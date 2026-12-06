@@ -17,14 +17,23 @@ import { useZones } from '../hooks/useZones';
 import { useTelemetrySource } from '../hooks/useTelemetrySource';
 import { useThresholdsByCrop } from '../hooks/useThresholds';
 import { useHistory } from '../hooks/useHistory';
+import ExportCsvButton from '../components/ExportCsvButton';
+import ExportPdfButton from '../components/ExportPdfButton';
 import { mergeZoneIds, zoneLabel } from '../lib/zones';
+import type { HistoryExportMeta } from '../lib/csvExport';
 import {
+  customRangeError,
+  granularityText,
   HISTORY_RANGES,
   HISTORY_VARIABLES,
+  MAX_HISTORY_DAYS,
+  resolveHistoryRange,
   seriesValues,
   yDomain,
+  type HistoryGranularity,
   type HistoryPoint,
   type HistoryRange,
+  type HistorySelection,
 } from '../lib/history';
 import { VARIABLES, GROUP_LABEL, formatValue, idealText, type VariableGroup } from '../lib/plainLanguage';
 import type { HydroponicVariable, ThresholdRange } from '../lib/sensorThresholds';
@@ -33,6 +42,8 @@ const GROUPS: VariableGroup[] = ['aire', 'agua'];
 
 const hourFormat = new Intl.DateTimeFormat('es-MX', { hour: '2-digit', minute: '2-digit' });
 const dayFormat = new Intl.DateTimeFormat('es-MX', { weekday: 'short', day: 'numeric' });
+const longDayFormat = new Intl.DateTimeFormat('es-MX', { day: 'numeric', month: 'short' });
+const dateFormat = new Intl.DateTimeFormat('es-MX', { day: '2-digit', month: 'short', year: 'numeric' });
 const fullFormat = new Intl.DateTimeFormat('es-MX', {
   weekday: 'short',
   day: 'numeric',
@@ -41,7 +52,7 @@ const fullFormat = new Intl.DateTimeFormat('es-MX', {
   minute: '2-digit',
 });
 
-/** Página de histórico por zona: 24 h o 7 días con líneas de umbral (HU-07, T7.2 #76). */
+/** Página de histórico por zona: 24 h, 7 días, 30 días, ciclo o rango elegido (#157). */
 export default function HistoryPage() {
   const { activeWorkspace } = useAuth();
   const greenhouseId = activeWorkspace?.id ?? null;
@@ -58,12 +69,74 @@ export default function HistoryPage() {
   const [searchParams] = useSearchParams();
   const [pickedZone, setPickedZone] = useState<string | null>(() => searchParams.get('zona'));
   const zoneId = pickedZone && zoneIds.includes(pickedZone) ? pickedZone : (zoneIds[0] ?? null);
-  const [range, setRange] = useState<HistoryRange>('24h');
+
+  const [selection, setSelection] = useState<HistorySelection>({ range: '24h' });
+  const [customFrom, setCustomFrom] = useState('');
+  const [customTo, setCustomTo] = useState('');
+  const [customError, setCustomError] = useState<string | null>(null);
+
+  const { points, loading, error, reload } = useHistory(greenhouseId, zoneId, selection);
 
   // Umbrales del cultivo de la zona elegida (jitomate o lechuga).
   const { forCrop } = useThresholdsByCrop(greenhouseId);
   const thresholds = forCrop(zoneId ? (zonesById[zoneId]?.crop ?? liveZones[zoneId]?.crop) : null);
-  const { points, loading, error, reload } = useHistory(greenhouseId, zoneId, range);
+
+  // Resolución del rango: fechas, colección y si se exporta por minuto o por hora.
+  const resolved = useMemo(() => {
+    try {
+      return resolveHistoryRange(selection);
+    } catch {
+      return null;
+    }
+  }, [selection]);
+
+  const today = useMemo(() => new Date(), []);
+  const minDate = new Date(today.getTime() - MAX_HISTORY_DAYS * 24 * 60 * 60 * 1000)
+    .toISOString()
+    .slice(0, 10);
+  const maxDate = today.toISOString().slice(0, 10);
+
+  const rangeLabel =
+    selection.range === 'custom' && resolved
+      ? `Personalizado (${dateFormat.format(resolved.from)} – ${dateFormat.format(resolved.to)})`
+      : HISTORY_RANGES.find((r) => r.value === selection.range)?.label ?? 'Últimas 24 horas';
+
+  const exportMeta: HistoryExportMeta | null = resolved
+    ? {
+        zoneLabel: zoneId ? zoneLabel(zoneId, zonesById, liveZones[zoneId]?.crop) : 'zona',
+        range: selection.range,
+        rangeLabel,
+        from: resolved.from,
+        to: resolved.to,
+        granularity: resolved.granularity,
+      }
+    : null;
+
+  function chooseRange(range: HistoryRange) {
+    setCustomError(null);
+    setSelection({ range });
+  }
+
+  function applyCustom() {
+    if (!customFrom || !customTo) {
+      setCustomError('Elige la fecha de inicio y la de fin.');
+      return;
+    }
+    const from = new Date(`${customFrom}T00:00:00`);
+    const endOfDay = new Date(`${customTo}T23:59:59.999`);
+    const to = new Date(Math.min(endOfDay.getTime(), Date.now()));
+    const problem = customRangeError(from, to, new Date());
+    if (problem) {
+      setCustomError(problem);
+      return;
+    }
+    setCustomError(null);
+    setSelection({ range: 'custom', from, to });
+  }
+
+  const dateText = resolved
+    ? `${dateFormat.format(resolved.from)} – ${dateFormat.format(resolved.to)}`
+    : '';
 
   return (
     <div
@@ -74,6 +147,7 @@ export default function HistoryPage() {
         <h1 className="display">Histórico</h1>
         <p style={{ maxWidth: 560 }}>
           Cómo han cambiado las lecturas de una zona. La franja verde marca el rango ideal.
+          Elige el periodo y, si eres administrador, descárgalo en CSV o PDF.
         </p>
       </header>
 
@@ -99,14 +173,14 @@ export default function HistoryPage() {
           </select>
         </label>
 
-        <div role="group" aria-label="Periodo" style={{ display: 'flex', gap: 'var(--space-xs)' }}>
+        <div role="group" aria-label="Periodo" style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-xs)' }}>
           {HISTORY_RANGES.map((r) => (
             <button
               key={r.value}
               type="button"
-              className={range === r.value ? 'btn-nm-primary' : 'btn-nm-secondary'}
-              aria-pressed={range === r.value}
-              onClick={() => setRange(r.value)}
+              className={selection.range === r.value ? 'btn-nm-primary' : 'btn-nm-secondary'}
+              aria-pressed={selection.range === r.value}
+              onClick={() => chooseRange(r.value)}
               style={{ minHeight: 48 }}
             >
               {r.label}
@@ -125,15 +199,53 @@ export default function HistoryPage() {
           <RefreshCw size={16} strokeWidth={1.5} aria-hidden="true" className={loading ? 'animate-spin' : undefined} />
           Actualizar
         </button>
+
+        <fieldset
+          style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'flex-end', gap: 'var(--space-xs)', border: '1px solid var(--line)', borderRadius: 12, padding: '8px 12px', margin: 0 }}
+        >
+          <legend className="metric-label">Personalizado (hasta 120 días)</legend>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span className="metric-label">Desde</span>
+            <input
+              type="date"
+              value={customFrom}
+              min={minDate}
+              max={maxDate}
+              onChange={(e) => setCustomFrom(e.target.value)}
+              style={{ minHeight: 48, color: 'var(--text-primary)', background: 'var(--surface-strong)', border: '1px solid var(--line)', borderRadius: 12, padding: '0 8px', font: 'inherit' }}
+            />
+          </label>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+            <span className="metric-label">Hasta</span>
+            <input
+              type="date"
+              value={customTo}
+              min={customFrom || minDate}
+              max={maxDate}
+              onChange={(e) => setCustomTo(e.target.value)}
+              style={{ minHeight: 48, color: 'var(--text-primary)', background: 'var(--surface-strong)', border: '1px solid var(--line)', borderRadius: 12, padding: '0 8px', font: 'inherit' }}
+            />
+          </label>
+          <button type="button" className="btn-nm-secondary" onClick={applyCustom} style={{ minHeight: 48 }}>
+            Aplicar
+          </button>
+        </fieldset>
+
+        {exportMeta && !error && points.length > 0 && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-xs)' }}>
+            <ExportCsvButton points={points} meta={exportMeta} />
+            <ExportPdfButton points={points} meta={exportMeta} chartContainerId="historico-charts" />
+          </div>
+        )}
       </section>
 
       <p className="metric-label" role="status">
         {loading
           ? 'Cargando histórico…'
-          : range === '7d'
-            ? 'Promedio de cada hora.'
-            : points.length > 0
-              ? `${points.length} puntos en las últimas 24 horas.`
+          : customError
+            ? customError
+            : resolved
+              ? `${rangeLabel} · ${granularityText(resolved.granularity)} · ${points.length} puntos · ${dateText}`
               : ''}
       </p>
 
@@ -143,25 +255,34 @@ export default function HistoryPage() {
         </div>
       ) : !zoneId ? (
         <EmptyMessage text="Todavía no hay zonas con lecturas en este invernadero." />
-      ) : !loading && points.length === 0 ? (
+      ) : !loading && points.length === 0 && !customError ? (
         <EmptyMessage
           text={
-            range === '7d'
-              ? 'No hay promedios por hora de esta zona en los últimos 7 días.'
-              : 'No hay lecturas de esta zona en las últimas 24 horas.'
+            resolved?.granularity === 'hourly'
+              ? `No hay promedios por hora de esta zona en ${rangeLabel.toLowerCase()}.`
+              : `No hay lecturas de esta zona en ${rangeLabel.toLowerCase()}.`
           }
         />
       ) : (
-        GROUPS.map((group) => (
-          <section key={group} aria-labelledby={`historico-${group}`} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-sm)' }}>
-            <h2 id={`historico-${group}`} style={{ fontSize: '1.125rem' }}>{GROUP_LABEL[group]}</h2>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: 'var(--space-sm)' }}>
-              {HISTORY_VARIABLES.filter((v) => VARIABLES[v].group === group).map((v) => (
-                <VariableChart key={v} variable={v} points={points} range={range} threshold={thresholds[v]} />
-              ))}
-            </div>
-          </section>
-        ))
+        <div id="historico-charts" style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-md)' }}>
+          {GROUPS.map((group) => (
+            <section key={group} aria-labelledby={`historico-${group}`} style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-sm)' }}>
+              <h2 id={`historico-${group}`} style={{ fontSize: '1.125rem' }}>{GROUP_LABEL[group]}</h2>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 320px), 1fr))', gap: 'var(--space-sm)' }}>
+                {HISTORY_VARIABLES.filter((v) => VARIABLES[v].group === group).map((v) => (
+                  <VariableChart
+                    key={v}
+                    variable={v}
+                    points={points}
+                    range={selection.range}
+                    granularity={resolved?.granularity ?? 'minute'}
+                    threshold={thresholds[v]}
+                  />
+                ))}
+              </div>
+            </section>
+          ))}
+        </div>
       )}
     </div>
   );
@@ -179,11 +300,13 @@ function VariableChart({
   variable,
   points,
   range,
+  granularity,
   threshold,
 }: {
   variable: HydroponicVariable;
   points: HistoryPoint[];
   range: HistoryRange;
+  granularity: HistoryGranularity;
   threshold: ThresholdRange;
 }) {
   const info = VARIABLES[variable];
@@ -201,6 +324,7 @@ function VariableChart({
     avg === null || min === null || max === null
       ? 'Sin datos de esta variable en el periodo.'
       : `Promedio ${formatValue(variable, avg)}${unit} · mín. ${formatValue(variable, min)} · máx. ${formatValue(variable, max)}`;
+  const tickFormat = granularity === 'hourly' ? longDayFormat : range === '7d' || range === 'custom' ? dayFormat : hourFormat;
 
   return (
     <article className="glass" style={{ padding: 'var(--space-sm) var(--space-md)', display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
@@ -233,7 +357,7 @@ function VariableChart({
                 type="number"
                 scale="time"
                 domain={['dataMin', 'dataMax']}
-                tickFormatter={(t: number) => (range === '7d' ? dayFormat : hourFormat).format(new Date(t))}
+                tickFormatter={(t: number) => tickFormat.format(new Date(t))}
                 stroke="var(--text-secondary)"
                 tick={{ fontSize: 12, fill: 'var(--text-secondary)' }}
                 minTickGap={24}
@@ -257,7 +381,7 @@ function VariableChart({
                 labelFormatter={(label) => fullFormat.format(new Date(Number(label)))}
                 formatter={(value) => [
                   typeof value === 'number' ? `${formatValue(variable, value)}${unit}` : String(value),
-                  range === '7d' ? 'Promedio de la hora' : info.name,
+                  granularityText(granularity),
                 ]}
               />
               <Line

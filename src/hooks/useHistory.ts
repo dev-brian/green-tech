@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { fetchHistory, historyErrorMessage } from '../lib/historyService';
-import type { HistoryPoint, HistoryRange } from '../lib/history';
+import type { HistoryPoint, HistorySelection } from '../lib/history';
 
 interface HistoryResult {
   key: string;
@@ -9,24 +9,25 @@ interface HistoryResult {
 }
 
 /**
- * Histórico de una zona para el rango elegido (T7.2 #76).
+ * Histórico de una zona para la selección elegida (T7.2 #76; rangos #157).
  * `reload` vuelve a pedir los datos. El estado de carga se deriva de la
  * petición vigente, así que no hace falta cambiar estado dentro del efecto.
  */
 export function useHistory(
   greenhouseId: string | null,
   zoneId: string | null,
-  range: HistoryRange,
+  selection: HistorySelection,
 ) {
   const [result, setResult] = useState<HistoryResult | null>(null);
   const [reloadCount, setReloadCount] = useState(0);
 
-  const key = greenhouseId && zoneId ? `${greenhouseId}|${zoneId}|${range}|${reloadCount}` : null;
+  const rangeKey = `${selection.range}|${selection.from?.getTime() ?? ''}|${selection.to?.getTime() ?? ''}`;
+  const key = greenhouseId && zoneId ? `${greenhouseId}|${zoneId}|${rangeKey}|${reloadCount}` : null;
 
   useEffect(() => {
     if (!key || !greenhouseId || !zoneId) return;
     let ignore = false;
-    fetchHistory(greenhouseId, zoneId, range)
+    fetchHistory(greenhouseId, zoneId, selection)
       .then((points) => {
         if (!ignore) setResult({ key, points, error: null });
       })
@@ -37,7 +38,7 @@ export function useHistory(
     return () => {
       ignore = true;
     };
-  }, [key, greenhouseId, zoneId, range]);
+  }, [key, greenhouseId, zoneId, selection]);
 
   const current = result && result.key === key ? result : null;
   // Al recargar la misma zona y rango se siguen mostrando los datos anteriores.

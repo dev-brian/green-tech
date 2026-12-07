@@ -1,20 +1,21 @@
-import type { TelemetryReading } from '../hooks/useTelemetry';
-import { CSV_VARIABLES } from './csvExport.ts';
-
 /**
- * T7.4 (#78) — Exportación del histórico a PDF (parte de HU-07).
+ * Exportación del histórico a PDF (HU-07 T7.4; rangos y granularidad #157).
  *
- * El PDF lleva: encabezado (zona, rango, fecha), la gráfica capturada y un
- * resumen estadístico (promedio, mínimo y máximo por variable).
- *
- * La captura serializa el `<svg>` que dibuja Recharts en vez de usar
+ * El PDF lleva: encabezado con zona, rango, granularidad y fechas, las
+ * gráficas capturadas y un resumen estadístico (promedio, mínimo y máximo
+ * por variable). Se captura el `<svg>` de Recharts en vez de usar
  * html2canvas: Tailwind v4 emite colores `oklch` que html2canvas no sabe
- * parsear, y el SVG de Recharts ya trae los colores como atributos.
- * `jspdf` se importa de forma dinámica para no engordar el bundle inicial.
+ * parsear. `jspdf` se importa de forma dinámica para no engordar el bundle.
  *
- * `buildPdfSummary` y `buildPdfFilename` son puros para probarlos con
- * `node --test`; el resto solo corre en el navegador.
+ * `buildPdfSummary`, `formatPointsRange` y `buildHistoryPdfFilename` son puros
+ * para probarlos con `node --test`; el resto solo corre en el navegador.
  */
+import {
+  HISTORY_VARIABLES,
+  granularityText,
+  type HistoryPoint,
+} from './history.ts';
+import { CSV_VARIABLES, type HistoryExportMeta } from './csvExport.ts';
 
 export interface PdfSummaryRow {
   label: string;
@@ -27,38 +28,45 @@ function round1(n: number): number {
   return Math.round(n * 10) / 10;
 }
 
-/** Resumen estadístico por variable: promedio, mínimo y máximo. */
-export function buildPdfSummary(
-  readings: ReadonlyArray<TelemetryReading>,
-): PdfSummaryRow[] {
-  if (readings.length === 0) return [];
-  return CSV_VARIABLES.map(({ key, label }) => {
-    const values = readings.map((r) => r[key] as number);
-    const avg = values.reduce((a, b) => a + b, 0) / values.length;
-    return {
+/** Resumen por variable del rango exportado. En promedios por hora, los
+ * extremos son los mínimos y máximos reales guardados en cada hora. */
+export function buildPdfSummary(points: ReadonlyArray<HistoryPoint>): PdfSummaryRow[] {
+  if (points.length === 0) return [];
+  const rows: PdfSummaryRow[] = [];
+  for (const { key, label } of CSV_VARIABLES) {
+    if (!HISTORY_VARIABLES.includes(key)) continue;
+    const values = points.map((p) => p[key]).filter((x): x is number => x !== undefined);
+    if (values.length === 0) continue;
+    const bounds = points.map((p) => p.stats?.[key]).filter((b) => b !== undefined);
+    rows.push({
       label,
-      avg: round1(avg),
-      min: round1(Math.min(...values)),
-      max: round1(Math.max(...values)),
-    };
-  });
+      avg: round1(values.reduce((a, b) => a + b, 0) / values.length),
+      min: round1(
+        bounds.length > 0 ? Math.min(...bounds.map((b) => b.min)) : Math.min(...values),
+      ),
+      max: round1(
+        bounds.length > 0 ? Math.max(...bounds.map((b) => b.max)) : Math.max(...values),
+      ),
+    });
+  }
+  return rows;
 }
 
-/** Nombre de archivo: `greentech_historico_<zona>_<AAAA-MM-DD>.pdf`. */
-export function buildPdfFilename(zoneLabel: string, now: Date = new Date()): string {
+/** Nombre: `greentech_historico_<zona>_<rango>_<AAAA-MM-DD>.pdf`. */
+export function buildHistoryPdfFilename(meta: HistoryExportMeta, now: Date = new Date()): string {
   const stamp = now.toISOString().slice(0, 10);
   const safeZone =
-    zoneLabel
+    meta.zoneLabel
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '') || 'zona';
-  return `greentech_historico_${safeZone}_${stamp}.pdf`;
+  return `greentech_historico_${safeZone}_${meta.range}_${stamp}.pdf`;
 }
 
-/** Rango real de las lecturas: "14 nov, 08:00 – 14 nov, 14:00". */
-export function formatReadingsRange(readings: ReadonlyArray<TelemetryReading>): string {
-  if (readings.length === 0) return '—';
-  const times = readings.map((r) => r.timestamp.getTime());
+/** Rango real de los puntos: "14 nov, 08:00 – 14 nov, 14:00". */
+export function formatPointsRange(points: ReadonlyArray<HistoryPoint>): string {
+  if (points.length === 0) return '—';
+  const times = points.map((p) => p.t);
   const fmt = (d: Date) =>
     d.toLocaleString('es-MX', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
   return `${fmt(new Date(Math.min(...times)))} – ${fmt(new Date(Math.max(...times)))}`;
@@ -66,7 +74,7 @@ export function formatReadingsRange(readings: ReadonlyArray<TelemetryReading>): 
 
 // ─── Captura del SVG de Recharts ─────────────────────────────────────────────
 
-/** Fondo de las gráficas del Dashboard (CHART_COLORS.bg). */
+/** Fondo de las gráficas del histórico (surface del tema oscuro). */
 const CHART_BG = '#1e222b';
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -93,9 +101,17 @@ async function svgToPngDataUrl(
   clone.setAttribute('width', String(width));
   clone.setAttribute('height', String(height));
 
-  // El SVG serializado no trae el CSS de la página: inyectamos la fuente.
+  // El SVG serializado no trae el CSS de la página: resolvemos las variables
+  // que usan los trazos de Recharts e inyectamos la fuente.
+  const rootStyle = getComputedStyle(document.documentElement);
+  const vars = ['--leaf', '--line', '--text-secondary', '--status-blue', '--status-ok-soft'];
+  let css = 'text { font-family: Inter, system-ui, sans-serif; }';
+  for (const name of vars) {
+    const value = rootStyle.getPropertyValue(name).trim();
+    if (value) css += `:root { ${name}: ${value}; }`;
+  }
   const style = document.createElementNS('http://www.w3.org/2000/svg', 'style');
-  style.textContent = 'text { font-family: Inter, system-ui, sans-serif; }';
+  style.textContent = css;
   clone.insertBefore(style, clone.firstChild);
 
   const xml = new XMLSerializer().serializeToString(clone);
@@ -120,28 +136,30 @@ async function svgToPngDataUrl(
 
 // ─── Generación del PDF ──────────────────────────────────────────────────────
 
-export interface ExportPdfOptions {
+export interface ExportHistoryPdfOptions {
   /** Contenedor de las gráficas (se buscan sus `<svg>` dentro). */
   container: HTMLElement;
-  readings: ReadonlyArray<TelemetryReading>;
-  zoneLabel: string;
+  points: ReadonlyArray<HistoryPoint>;
+  meta: HistoryExportMeta;
 }
 
-export async function exportPdf({
+export async function exportHistoryPdf({
   container,
-  readings,
-  zoneLabel,
-}: ExportPdfOptions): Promise<void> {
+  points,
+  meta,
+}: ExportHistoryPdfOptions): Promise<void> {
   const { jsPDF } = await import('jspdf');
 
-  // Solo los SVG grandes (las gráficas); se ignoran iconos lucide, si los hay.
+  // Solo los SVG grandes (las gráficas); se ignoran los iconos lucide.
   const svgs = Array.from(container.querySelectorAll('svg')).filter(
     (s) => s.getBoundingClientRect().width > 120,
   );
   const charts: { title: string; png: { data: string; width: number; height: number } }[] = [];
   for (const svg of svgs) {
     const title =
-      svg.closest('.nm-flat')?.querySelector('h3')?.textContent?.trim() ?? 'Gráfica';
+      svg.closest('article')?.querySelector('h3')?.textContent?.trim() ??
+      svg.closest('.glass')?.querySelector('h3')?.textContent?.trim() ??
+      'Gráfica';
     charts.push({ title, png: await svgToPngDataUrl(svg, CHART_BG) });
   }
 
@@ -162,18 +180,22 @@ export async function exportPdf({
   // ── Encabezado ──
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(16);
-  pdf.setTextColor(16, 185, 129); // --accent
+  pdf.setTextColor(16, 185, 129);
   pdf.text('GreenTech · Reporte de histórico', margin, y);
   y += 9;
 
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(10);
   pdf.setTextColor(60, 60, 60);
-  pdf.text(`Zona: ${zoneLabel}`, margin, y);
+  pdf.text(`Zona: ${meta.zoneLabel}`, margin, y);
   y += 5;
-  pdf.text(`Rango: ${formatReadingsRange(readings)}`, margin, y);
+  pdf.text(`Rango: ${meta.rangeLabel}`, margin, y);
   y += 5;
-  pdf.text(`Lecturas incluidas: ${readings.length}`, margin, y);
+  pdf.text(`Datos: ${granularityText(meta.granularity)}`, margin, y);
+  y += 5;
+  pdf.text(`Fechas: ${formatPointsRange(points)}`, margin, y);
+  y += 5;
+  pdf.text(`Puntos incluidos: ${points.length}`, margin, y);
   y += 5;
   pdf.text(`Generado: ${new Date().toLocaleString('es-MX')}`, margin, y);
   y += 9;
@@ -194,7 +216,7 @@ export async function exportPdf({
   }
 
   // ── Resumen estadístico ──
-  const summary = buildPdfSummary(readings);
+  const summary = buildPdfSummary(points);
   if (summary.length > 0) {
     ensureRoom(16 + summary.length * 6);
     pdf.setFont('helvetica', 'bold');
@@ -205,7 +227,6 @@ export async function exportPdf({
 
     const cols = [margin, margin + 86, margin + 124, margin + 162];
     pdf.setFontSize(9);
-    pdf.setFont('helvetica', 'bold');
     pdf.text('Variable', cols[0], y);
     pdf.text('Promedio', cols[1], y);
     pdf.text('Mínimo', cols[2], y);
@@ -223,5 +244,5 @@ export async function exportPdf({
     }
   }
 
-  pdf.save(buildPdfFilename(zoneLabel));
+  pdf.save(buildHistoryPdfFilename(meta));
 }

@@ -1,21 +1,32 @@
 /**
- * Histórico de lecturas (HU-07 #74, T7.2 #76).
+ * Histórico de lecturas (HU-07 #74, T7.2 #76; rangos y exportación #157).
  *
  * Funciones puras, sin Firebase, para que `node --test` las pruebe sin el SDK
  * del navegador. El acceso a Firestore está en `historyService.ts`.
  *
- * - 24 h: lecturas crudas de `greenhouses/{id}/readings` (contrato §2.2).
- * - 7 días: promedios por hora de `greenhouses/{id}/readingsHourly`
- *   (contrato §2.3), así se leen como máximo 168 documentos por zona.
+ * Fuentes acordadas para #157:
+ * - 24 h y 7 días: lecturas crudas de `greenhouses/{id}/readings` (por minuto).
+ * - 30 días y ciclo completo (hasta 120 días): promedios por hora de
+ *   `greenhouses/{id}/readingsHourly` (contrato §2.3).
+ * - Personalizado: por minuto si cae en los últimos 7 días, por hora si no.
  */
 import type { HydroponicVariable } from './sensorThresholds';
 
-export type HistoryRange = '24h' | '7d';
+export type HistoryRange = '24h' | '7d' | '30d' | 'cycle' | 'custom';
 
 export const HISTORY_RANGES: { value: HistoryRange; label: string; hours: number }[] = [
   { value: '24h', label: 'Últimas 24 horas', hours: 24 },
   { value: '7d', label: 'Últimos 7 días', hours: 24 * 7 },
+  { value: '30d', label: 'Últimos 30 días', hours: 24 * 30 },
+  { value: 'cycle', label: 'Ciclo completo', hours: 24 * 120 },
+  { value: 'custom', label: 'Personalizado', hours: 0 },
 ];
+
+/** Tope del histórico (120 días, dependencia #156). */
+export const MAX_HISTORY_DAYS = 120;
+export const MAX_HISTORY_HOURS = MAX_HISTORY_DAYS * 24;
+/** Los últimos 7 días se sirven con lecturas crudas; el resto, por hora. */
+export const MINUTE_HISTORY_HOURS = 24 * 7;
 
 /** Las 7 variables, en el mismo orden que el dashboard. */
 export const HISTORY_VARIABLES: HydroponicVariable[] = [
@@ -28,8 +39,29 @@ export const HISTORY_VARIABLES: HydroponicVariable[] = [
   'tankLevel',
 ];
 
+/** De dónde se leen los datos y con qué granularidad se exportan. */
+export type HistorySource = 'readings' | 'readingsHourly';
+export type HistoryGranularity = 'minute' | 'hourly';
+
+/** Selección de la UI: un rango fijo o dos fechas elegidas por el usuario. */
+export interface HistorySelection {
+  range: HistoryRange;
+  from?: Date;
+  to?: Date;
+}
+
+export interface ResolvedHistoryRange {
+  from: Date;
+  to: Date;
+  source: HistorySource;
+  granularity: HistoryGranularity;
+}
+
 /** Un punto de la gráfica: `t` en milisegundos y el valor de cada variable. */
-export type HistoryPoint = { t: number } & Partial<Record<HydroponicVariable, number>>;
+export type VariableBounds = { min: number; max: number };
+export type HistoryPoint = { t: number; stats?: Partial<Record<HydroponicVariable, VariableBounds>> } & Partial<
+  Record<HydroponicVariable, number>
+>;
 
 /** Máximo de puntos que se dibujan; con más, la línea no se ve mejor y pesa. */
 export const MAX_CHART_POINTS = 288;
@@ -38,9 +70,62 @@ export function rangeHours(range: HistoryRange): number {
   return HISTORY_RANGES.find((r) => r.value === range)?.hours ?? 24;
 }
 
+/** Texto que distingue el CSV/PDF por minuto del de promedios por hora. */
+export function granularityText(granularity: HistoryGranularity): string {
+  return granularity === 'minute' ? 'minuto' : 'promedio por hora';
+}
+
+/** Valida el rango personalizado: fechas reales, ordenadas y de los últimos 120 días. */
+export function customRangeError(from: Date, to: Date, now: Date = new Date()): string | null {
+  if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
+    return 'Elige fechas válidas.';
+  }
+  if (from.getTime() > to.getTime()) {
+    return 'La fecha de inicio debe ser anterior a la de fin.';
+  }
+  const earliest = now.getTime() - MAX_HISTORY_HOURS * 60 * 60 * 1000;
+  if (from.getTime() < earliest) {
+    return 'La fecha de inicio queda fuera de los últimos 120 días.';
+  }
+  if (to.getTime() > now.getTime()) {
+    return 'La fecha de fin no puede estar en el futuro.';
+  }
+  return null;
+}
+
+/** Resuelve la selección de la UI en fechas, colección y granularidad. */
+export function resolveHistoryRange(
+  selection: HistorySelection,
+  now: Date = new Date(),
+): ResolvedHistoryRange {
+  if (selection.range === 'custom') {
+    const from = selection.from ?? new Date(now.getTime() - 24 * 60 * 60 * 1000);
+    const to = selection.to ?? now;
+    const error = customRangeError(from, to, now);
+    if (error) throw new Error(error);
+    // "Por minuto si cae en los últimos 7 días, si no por hora" (#157).
+    const minute = from.getTime() >= now.getTime() - MINUTE_HISTORY_HOURS * 60 * 60 * 1000;
+    return {
+      from,
+      to,
+      source: minute ? 'readings' : 'readingsHourly',
+      granularity: minute ? 'minute' : 'hourly',
+    };
+  }
+
+  const from = new Date(now.getTime() - rangeHours(selection.range) * 60 * 60 * 1000);
+  const hourly = selection.range === '30d' || selection.range === 'cycle';
+  return {
+    from,
+    to: now,
+    source: hourly ? 'readingsHourly' : 'readings',
+    granularity: hourly ? 'hourly' : 'minute',
+  };
+}
+
 /** Desde cuándo se piden datos para el rango elegido. */
 export function rangeStart(range: HistoryRange, now: Date): Date {
-  return new Date(now.getTime() - rangeHours(range) * 60 * 60 * 1000);
+  return resolveHistoryRange({ range }, now).from;
 }
 
 /** Acepta Timestamp de Firestore, Date, texto ISO o milisegundos. */
@@ -75,7 +160,7 @@ export function parseReadingDoc(data: Record<string, unknown>): HistoryPoint | n
   return point;
 }
 
-/** Documento de `readingsHourly` → punto con el promedio de cada variable. */
+/** Documento de `readingsHourly` → promedio y, si están, mínimo y máximo. */
 export function parseHourlyDoc(data: Record<string, unknown>): HistoryPoint | null {
   const date = toDate(data.hour);
   if (!date) return null;
@@ -83,8 +168,16 @@ export function parseHourlyDoc(data: Record<string, unknown>): HistoryPoint | nu
   for (const v of HISTORY_VARIABLES) {
     const stats = data[v];
     if (stats && typeof stats === 'object' && 'avg' in stats) {
-      const value = finite((stats as { avg: unknown }).avg);
-      if (value !== undefined) point[v] = value;
+      const s = stats as { avg: unknown; min?: unknown; max?: unknown };
+      const avg = finite(s.avg);
+      if (avg === undefined) continue;
+      point[v] = avg;
+      const min = finite(s.min);
+      const max = finite(s.max);
+      if (min !== undefined && max !== undefined) {
+        point.stats ??= {};
+        point.stats[v] = { min, max };
+      }
     }
   }
   return point;
@@ -99,7 +192,8 @@ export function sortPoints(points: HistoryPoint[]): HistoryPoint[] {
 
 /**
  * Reduce la serie a `max` puntos promediando grupos consecutivos.
- * Cada variable se promedia solo con los valores que existen en el grupo.
+ * Cada variable se promedia solo con los valores que existen en el grupo;
+ * los mínimos y máximos de los promedios se conservan para exportar.
  */
 export function downsample(points: HistoryPoint[], max = MAX_CHART_POINTS): HistoryPoint[] {
   if (max < 1 || points.length <= max) return points;
@@ -111,6 +205,14 @@ export function downsample(points: HistoryPoint[], max = MAX_CHART_POINTS): Hist
     for (const v of HISTORY_VARIABLES) {
       const values = group.map((p) => p[v]).filter((x): x is number => x !== undefined);
       if (values.length > 0) point[v] = values.reduce((s, x) => s + x, 0) / values.length;
+      const bounds = group.map((p) => p.stats?.[v]).filter((x): x is VariableBounds => x !== undefined);
+      if (bounds.length > 0) {
+        point.stats ??= {};
+        point.stats[v] = {
+          min: Math.min(...bounds.map((b) => b.min)),
+          max: Math.max(...bounds.map((b) => b.max)),
+        };
+      }
     }
     out.push(point);
   }

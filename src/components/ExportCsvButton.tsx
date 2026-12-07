@@ -1,52 +1,43 @@
 import { Download } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { downloadCsv } from '../lib/csvExport';
-import type { TelemetryReading } from '../hooks/useTelemetry';
+import { downloadHistoryCsv, type HistoryExportMeta } from '../lib/csvExport';
+import type { HistoryPoint } from '../lib/history';
 
 /**
- * T7.3 (#77) — Botón "Exportar CSV" del histórico (HU-07).
+ * Exportar CSV del rango visible en el histórico (T7.3 #77, #157).
  *
- * - Un operador **no ve** el botón (criterio de HU-07: la exportación es
- *   solo para administradores).
- * - Se deshabilita cuando no hay lecturas para exportar.
+ * - Un operador **no ve** el botón (la exportación es solo para administradores).
+ * - Se deshabilita cuando no hay puntos en el rango elegido.
  */
 export default function ExportCsvButton({
-  readings,
-  zoneLabel,
+  points,
+  meta,
 }: {
-  readings: ReadonlyArray<TelemetryReading>;
-  zoneLabel: string;
+  points: ReadonlyArray<HistoryPoint>;
+  meta: HistoryExportMeta;
 }) {
   const { isAdmin } = useAuth();
 
   if (!isAdmin) return null;
 
-  const disabled = readings.length === 0;
+  const disabled = points.length === 0;
 
   return (
     <button
       type="button"
-      className="nm-flat"
-      onClick={() => downloadCsv(readings, zoneLabel)}
+      className="btn-nm-secondary"
+      onClick={() => downloadHistoryCsv(points, meta)}
       disabled={disabled}
-      aria-label={`Exportar histórico de ${zoneLabel} en CSV`}
+      aria-label={`Exportar histórico de ${meta.zoneLabel} en CSV`}
       style={{
+        minHeight: 48,
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
         gap: 'var(--space-xs)',
-        minHeight: 48,
-        padding: '0 var(--space-sm)',
-        border: 'none',
-        borderRadius: 'var(--radius-sm)',
-        color: 'var(--accent)',
-        fontWeight: 600,
-        fontSize: '0.875rem',
-        cursor: disabled ? 'not-allowed' : 'pointer',
-        opacity: disabled ? 0.45 : 1,
       }}
     >
-      <Download size={16} strokeWidth={1.5} />
+      <Download size={16} strokeWidth={1.5} aria-hidden="true" />
       Exportar CSV
     </button>
   );

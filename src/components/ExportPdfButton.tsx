@@ -1,24 +1,25 @@
 import { useRef, useState } from 'react';
 import { FileText, Loader2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { exportPdf } from '../lib/pdfExport';
-import type { TelemetryReading } from '../hooks/useTelemetry';
+import { exportHistoryPdf } from '../lib/pdfExport';
+import type { HistoryExportMeta } from '../lib/csvExport';
+import type { HistoryPoint } from '../lib/history';
 
 /**
- * T7.4 (#78) — Botón "Exportar PDF" del histórico (HU-07).
+ * Exportar PDF del rango visible en el histórico (T7.4 #78, #157).
  *
  * - Un operador **no ve** el botón (mismo criterio que el CSV).
- * - Captura las gráficas del contenedor indicado y genera un PDF con
- *   encabezado, gráfica y resumen estadístico.
- * - Mientras genera, muestra un indicador y bloquea doble click.
+ * - Captura las gráficas del contenedor indicado y genera un PDF con el
+ *   encabezado del rango y el resumen estadístico de los puntos exportados.
+ * - Mientras genera, muestra un indicador y bloquea el doble click.
  */
 export default function ExportPdfButton({
-  readings,
-  zoneLabel,
+  points,
+  meta,
   chartContainerId,
 }: {
-  readings: ReadonlyArray<TelemetryReading>;
-  zoneLabel: string;
+  points: ReadonlyArray<HistoryPoint>;
+  meta: HistoryExportMeta;
   /** id del elemento DOM que contiene las gráficas a capturar. */
   chartContainerId: string;
 }) {
@@ -28,17 +29,17 @@ export default function ExportPdfButton({
 
   if (!isAdmin) return null;
 
-  const disabled = exporting || readings.length === 0;
+  const disabled = exporting || points.length === 0;
 
   async function handleExport() {
     if (busyRef.current) return;
     const container = document.getElementById(chartContainerId);
-    if (!container || readings.length === 0) return;
+    if (!container || points.length === 0) return;
 
     busyRef.current = true;
     setExporting(true);
     try {
-      await exportPdf({ container, readings, zoneLabel });
+      await exportHistoryPdf({ container, points, meta });
     } catch (err) {
       console.error('Error al exportar el PDF:', err);
     } finally {
@@ -50,30 +51,22 @@ export default function ExportPdfButton({
   return (
     <button
       type="button"
-      className="nm-flat"
+      className="btn-nm-secondary"
       onClick={handleExport}
       disabled={disabled}
-      aria-label={`Exportar reporte PDF de ${zoneLabel}`}
+      aria-label={`Exportar reporte PDF de ${meta.zoneLabel}`}
       style={{
+        minHeight: 48,
         display: 'inline-flex',
         alignItems: 'center',
         justifyContent: 'center',
         gap: 'var(--space-xs)',
-        minHeight: 48,
-        padding: '0 var(--space-sm)',
-        border: 'none',
-        borderRadius: 'var(--radius-sm)',
-        color: 'var(--accent)',
-        fontWeight: 600,
-        fontSize: '0.875rem',
-        cursor: disabled ? 'not-allowed' : 'pointer',
-        opacity: disabled ? 0.45 : 1,
       }}
     >
       {exporting ? (
-        <Loader2 size={16} strokeWidth={1.5} style={{ animation: 'spin 0.7s linear infinite' }} />
+        <Loader2 size={16} strokeWidth={1.5} style={{ animation: 'spin 0.7s linear infinite' }} aria-hidden="true" />
       ) : (
-        <FileText size={16} strokeWidth={1.5} />
+        <FileText size={16} strokeWidth={1.5} aria-hidden="true" />
       )}
       {exporting ? 'Generando…' : 'Exportar PDF'}
     </button>

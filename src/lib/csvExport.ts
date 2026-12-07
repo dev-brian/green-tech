@@ -1,15 +1,19 @@
-import type { TelemetryReading } from '../hooks/useTelemetry';
-
 /**
- * T7.3 (#77) — Exportación del histórico a CSV (parte de HU-07).
+ * Exportación del histórico a CSV (HU-07 T7.3; rangos y granularidad #157).
  *
- * Formato "largo" con las columnas que pide la historia de usuario:
- * `fecha,zona,variable,valor` — una fila por cada una de las 7 variables
- * hidropónicas de cada lectura (contrato v0.2, docs/contrato-datos.md §2.1).
- *
- * `buildCsv` es puro (no toca el DOM) para poder probarlo con `node --test`;
- * la descarga real vive en `downloadCsv`.
+ * Formato "largo": una fila por variable y punto, con una columna `tipo` que
+ * distingue las lecturas por minuto de los promedios por hora, y columnas
+ * `minimo`/`maximo` para los promedios (vacías en las lecturas por minuto).
+ * `buildHistoryCsv` es puro (no toca el DOM) para probarlo con `node --test`;
+ * la descarga real vive en `downloadHistoryCsv`.
  */
+import {
+  HISTORY_VARIABLES,
+  granularityText,
+  type HistoryGranularity,
+  type HistoryPoint,
+  type HistoryRange,
+} from './history.ts';
 
 /** Clave numérica de una lectura que se exporta al CSV. */
 export type CsvVariableKey =
@@ -32,8 +36,17 @@ export const CSV_VARIABLES: ReadonlyArray<{ key: CsvVariableKey; label: string }
   { key: 'tankLevel', label: 'Nivel del Tanque (%)' },
 ];
 
-/** Encabezado que pide HU-07: fecha, zona, variable, valor. */
-export const CSV_HEADER = 'fecha,zona,variable,valor';
+export const CSV_HISTORY_HEADER = 'fecha,tipo,zona,variable,valor,minimo,maximo';
+
+/** Datos del rango elegido que acompañan al archivo exportado. */
+export interface HistoryExportMeta {
+  zoneLabel: string;
+  range: HistoryRange;
+  rangeLabel: string;
+  from: Date;
+  to: Date;
+  granularity: HistoryGranularity;
+}
 
 /** Escapa un campo CSV según RFC 4180 (comas, comillas y saltos de línea). */
 function csvEscape(value: string): string {
@@ -43,45 +56,66 @@ function csvEscape(value: string): string {
   return value;
 }
 
-/**
- * Genera el contenido del CSV con BOM UTF-8 para que Excel reconozca
- * los acentos (ñ, á, °). Una fila por variable de cada lectura.
- */
-export function buildCsv(readings: ReadonlyArray<TelemetryReading>): string {
-  const rows: string[] = [CSV_HEADER];
+export function variableLabel(key: CsvVariableKey): string {
+  return CSV_VARIABLES.find((v) => v.key === key)?.label ?? key;
+}
 
-  for (const r of readings) {
-    const fecha = r.timestamp.toISOString();
-    const zona = csvEscape(r.zoneId);
-    for (const { key, label } of CSV_VARIABLES) {
-      rows.push(`${fecha},${zona},${csvEscape(label)},${r[key]}`);
+/**
+ * Genera el CSV con BOM UTF-8 para que Excel reconozca acentos y grados.
+ * Solo escribe valores que existen: nunca inventa lecturas. Los puntos son
+ * los que ya filtró `fetchHistoryPoints` para el rango elegido.
+ */
+export function buildHistoryCsv(
+  points: ReadonlyArray<HistoryPoint>,
+  meta: HistoryExportMeta,
+): string {
+  const rows: string[] = [CSV_HISTORY_HEADER];
+  const tipo = granularityText(meta.granularity);
+
+  for (const point of points) {
+    const fecha = new Date(point.t).toISOString();
+    for (const variable of HISTORY_VARIABLES) {
+      const value = point[variable];
+      if (value === undefined) continue;
+      const bounds = meta.granularity === 'hourly' ? point.stats?.[variable] : undefined;
+      rows.push(
+        [
+          fecha,
+          tipo,
+          csvEscape(meta.zoneLabel),
+          csvEscape(variableLabel(variable)),
+          String(value),
+          bounds ? String(bounds.min) : '',
+          bounds ? String(bounds.max) : '',
+        ].join(','),
+      );
     }
   }
 
   return '\uFEFF' + rows.join('\n');
 }
 
-/** Nombre de archivo: `greentech_historico_<zona>_<AAAA-MM-DD>.csv`. */
-export function buildCsvFilename(zoneLabel: string, now: Date = new Date()): string {
+/** Nombre: `greentech_historico_<zona>_<rango>_<AAAA-MM-DD>.csv`. */
+export function buildHistoryCsvFilename(meta: HistoryExportMeta, now: Date = new Date()): string {
   const stamp = now.toISOString().slice(0, 10);
   const safeZone =
-    zoneLabel
+    meta.zoneLabel
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '_')
       .replace(/^_+|_+$/g, '') || 'zona';
-  return `greentech_historico_${safeZone}_${stamp}.csv`;
+  return `greentech_historico_${safeZone}_${meta.range}_${stamp}.csv`;
 }
 
-/** Genera el CSV y dispara su descarga en el navegador. */
-export function downloadCsv(
-  readings: ReadonlyArray<TelemetryReading>,
-  zoneLabel: string,
+/** Genera el CSV del rango y dispara su descarga en el navegador. */
+export function downloadHistoryCsv(
+  points: ReadonlyArray<HistoryPoint>,
+  meta: HistoryExportMeta,
 ): void {
-  const blob = new Blob([buildCsv(readings)], { type: 'text/csv;charset=utf-8;' });
+  const blob = new Blob([buildHistoryCsv(points, meta)], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = buildCsvFilename(zoneLabel);
+  a.download = buildHistoryCsvFilename(meta);
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

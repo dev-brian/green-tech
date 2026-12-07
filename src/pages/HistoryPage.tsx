@@ -233,8 +233,21 @@ export default function HistoryPage() {
 
         {exportMeta && !error && points.length > 0 && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 'var(--space-xs)' }}>
-            <ExportCsvButton points={points} meta={exportMeta} />
-            <ExportPdfButton points={points} meta={exportMeta} chartContainerId="historico-charts" />
+            <ExportCsvButton
+              greenhouseId={greenhouseId}
+              zoneId={zoneId}
+              selection={selection}
+              meta={exportMeta}
+              hasData={points.length > 0}
+            />
+            <ExportPdfButton
+              greenhouseId={greenhouseId}
+              zoneId={zoneId}
+              selection={selection}
+              meta={exportMeta}
+              hasData={points.length > 0}
+              chartContainerId="historico-charts"
+            />
           </div>
         )}
       </section>
